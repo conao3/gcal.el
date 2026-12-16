@@ -5,5 +5,3 @@
 (package
  (gcal
   (recipe . (gcal :fetcher github :repo "conao3/gcal.el"))))
-
-(dev-dependency cort)

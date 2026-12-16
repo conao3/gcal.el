@@ -32,6 +32,7 @@
 
 (require 'gcal)
 (require 'org-id)
+(require 'org-element)
 
 ;; gcal-id
 
@@ -56,11 +57,11 @@
       (let* ((num (elt nums i))
              (dstbit (% (* i 5) 8)))
 
-        (setq last-byte (logior last-byte (lsh num (- 3 dstbit))))
+        (setq last-byte (logior last-byte (ash num (- 3 dstbit))))
 
         (when (>= dstbit 3)
           (push last-byte result)
-          (setq last-byte (logand (lsh num (- (+ 8 3) dstbit)) 255))))
+          (setq last-byte (logand (ash num (- (+ 8 3) dstbit)) 255))))
 
       (setq i (1+ i)))
 
@@ -78,9 +79,9 @@
     (while (< i string-len)
       (let* ((char (elt string i))
              (dstbit (% (* i 8) 5))
-             (left (logior (lsh char (- -3 dstbit)) last-byte))
-             (center (logand (lsh char (- 2 dstbit)) 31))
-             (right (logand (lsh char (- 7 dstbit)) 31)))
+             (left (logior (ash char (- -3 dstbit)) last-byte))
+             (center (logand (ash char (- 2 dstbit)) 31))
+             (right (logand (ash char (- 7 dstbit)) 31)))
         (push left result)
         (if (< dstbit 2)
             (setq last-byte center)
@@ -98,9 +99,9 @@
 
 (defun gcal-hexstr-to-bytes (str)
   (concat
-   (loop for (a b) on (mapcar (lambda (c) (string-to-number (string c) 16)) str)
+   (cl-loop for (a b) on (mapcar (lambda (c) (string-to-number (string c) 16)) str)
          by #'cddr
-         collect (+ (lsh a 4) b))))
+         collect (+ (ash a 4) b))))
 
 (defun gcal-hexstr-from-bytes (bytes)
   (mapconcat (lambda (c) (format "%02x" c)) bytes ""))
@@ -210,7 +211,7 @@
 
 すでに FILE を開いている場合はそのバッファから集めます。"
   ;; @todo Use temporary buffer when not visiting file?
-  ;; (if-let ((buffer (get-file-buffer file)))
+  ;; (if-let* ((buffer (get-file-buffer file)))
   ;;     (with-current-buffer buffer
   ;;       (gcal-org-parse-buffer))
   ;;   (with-temp-buffer
@@ -221,66 +222,58 @@
   (with-current-buffer (find-file-noselect file)
     (gcal-org-parse-buffer)))
 
+(defun gcal-org--timestamp-property (ts property)
+  "Read PROPERTY from the Org timestamp node or legacy plist TS."
+  (if (eq (car-safe ts) 'timestamp)
+      (org-element-property property ts)
+    (plist-get ts property)))
+
+(defun gcal-org--timestamp-start (ts)
+  "Return the year through minute of the start of Org timestamp TS."
+  (mapcar (lambda (key) (gcal-org--timestamp-property ts key))
+          '(:year-start :month-start :day-start :hour-start :minute-start)))
+
+(defun gcal-org--timestamp-end (ts)
+  "Return the year through minute of the end of Org timestamp TS."
+  (mapcar (lambda (key) (gcal-org--timestamp-property ts key))
+          '(:year-end :month-end :day-end :hour-end :minute-end)))
+
 (defun gcal-org-parse-buffer ()
-  "現在のバッファからイベントを集めます。
-
-タイムスタンプ一つ毎に一つのイベントを作ります。Agendaのデフォル
-ト(org-agenda-entry-types ?)がそうなっているからです。
-
-タイムスタンプ毎にイベントを作るとIDが重複するため、同一エントリー
-内でのタイムスタンプの序数を持たせています。"
+  "Return one calendar event per allowed Org timestamp under a heading.
+Create a missing Org ID for each heading with an eligible timestamp."
   (save-excursion
     (goto-char (point-min))
-    (let (entries events)
-      ;; search timestamps
+    (let ((ordinals (make-hash-table :test #'equal))
+          events)
       (while (re-search-forward org-ts-regexp nil t)
-        (goto-char (match-beginning 0))
-        (let* ((ts-prefix  (if (looking-back "\\(SCHEDULED\\|DEADLINE\\): *"
+        (let ((fallback (match-end 0)))
+          (goto-char (match-beginning 0))
+          (let* ((prefix (when (looking-back "\\(SCHEDULED\\|DEADLINE\\): *"
                                              (line-beginning-position))
-                               (match-string-no-properties 1)))
-               (ts-prefix-allowed (member ts-prefix gcal-org-allowed-timestamp-prefix))
-               ;; ID is not needed when ts-prefix is not allowed.
-               (id         (when ts-prefix-allowed (org-id-get-create))) ;; change (point)
-               (location   (org-entry-get (point) "LOCATION"))
-               (summary    (substring-no-properties (org-get-heading t t)))
-               (ts         (cadr (org-element-timestamp-parser)))
-               (ts-end-pos (plist-get ts :end))
-               (ts-start   (list
-                            (plist-get ts :year-start)
-                            (plist-get ts :month-start)
-                            (plist-get ts :day-start)
-                            (plist-get ts :hour-start)
-                            (plist-get ts :minute-start)))
-               (ts-end     (list
-                            (plist-get ts :year-end)
-                            (plist-get ts :month-end)
-                            (plist-get ts :day-end)
-                            (plist-get ts :hour-end)
-                            (plist-get ts :minute-end)))
-               (recurrence  (gcal-org-make-recurrence ts))
-               (same-entry-info  (assoc id entries))
-               (same-entry-count (length (nth 1 same-entry-info)))
-               (summary-prefix (gcal-org-parse-buffer--make-summary-prefix
-                                ts-prefix))
-               (oevent      (make-gcal-oevent
-                             :id id
-                             :ord same-entry-count
-                             :summary summary
-                             :ts-prefix ts-prefix
-                             :ts-start ts-start
-                             :ts-end ts-end
-                             :recurrence recurrence
-                             :location location
-                             :summary-prefix summary-prefix)))
-
-          (when ts-prefix-allowed
-            (when (null same-entry-info)           ; New ID found
-              (setq same-entry-info (list id nil))
-              (push same-entry-info entries))
-
-            (push oevent (nth 1 same-entry-info))
-            (push oevent events))
-          (goto-char ts-end-pos)))
+                           (match-string-no-properties 1)))
+                 (ts (org-element-timestamp-parser))
+                 (next (copy-marker (or (gcal-org--timestamp-property ts :end)
+                                        fallback))))
+            (unwind-protect
+                (when (and ts
+                           (member prefix gcal-org-allowed-timestamp-prefix)
+                           (not (org-before-first-heading-p)))
+                  (let* ((recurrence (gcal-org-make-recurrence ts))
+                         (id (org-id-get-create))
+                         (ord (gethash id ordinals 0)))
+                    (puthash id (1+ ord) ordinals)
+                    (push (make-gcal-oevent
+                           :id id :ord ord :ts-prefix prefix
+                           :summary (substring-no-properties (org-get-heading t t))
+                           :ts-start (gcal-org--timestamp-start ts)
+                           :ts-end (gcal-org--timestamp-end ts)
+                           :recurrence recurrence
+                           :location (org-entry-get (point) "LOCATION")
+                           :summary-prefix
+                           (gcal-org-parse-buffer--make-summary-prefix prefix))
+                          events)))
+              (goto-char next)
+              (set-marker next nil)))))
       (nreverse events))))
 
 (defun gcal-org-parse-buffer--make-summary-prefix (ts-prefix)
@@ -314,9 +307,9 @@ HEADER-MAXIMUMの深さまで、PATHをSEPARATORで繋げます。"
                   path))))
 
 (defun gcal-org-make-recurrence (ts)
-  (if-let ((repeater-type (plist-get ts :repeater-type))
-           (repeater-unit (plist-get ts :repeater-unit))
-           (repeater-value (plist-get ts :repeater-value))
+  (if-let* ((repeater-type (gcal-org--timestamp-property ts :repeater-type))
+           (repeater-unit (gcal-org--timestamp-property ts :repeater-unit))
+           (repeater-value (gcal-org--timestamp-property ts :repeater-value))
            (repeater-unit-str (cdr (assq
                                     repeater-unit
                                     '((hour . "HOURLY")
@@ -435,8 +428,7 @@ HEADER-MAXIMUMの深さまで、PATHをSEPARATORで繋げます。"
 ;;     (gcal-org-parse-file "~/my-schedule.org"))
 
 (defun gcal-org-push-oevents (calendar-id new-events old-events)
-  "Send delta between old-events and new-events to calendar(calendar-id).
-old-events will be destroyed."
+  "Send the delta between OLD-EVENTS and NEW-EVENTS to CALENDAR-ID."
   (let ((result-events))
     (gcal-oevents-diff
      old-events
@@ -492,14 +484,13 @@ old-events will be destroyed."
 ;; Pull oevents from Google Calendar
 
 (defun gcal-org-pull-oevents (calendar-id &optional params)
-  "Download calendar events as list of gcal-oevent."
-  (let ((gevents (gcal-events-list calendar-id params)))
-    (if (gcal-failed-p gevents)
-        (message "error %s" gevents)
-      ;; succeeded
-      (delq
-       nil
-       (mapcar #'gcal-oevent-from-gevent (cdr (assq 'items gevents)))))))
+  "Download all matching events on CALENDAR-ID for PARAMS as Org events.
+Signal `gcal-http-error' if any page fails."
+  (let ((gevents (gcal-events-list-all calendar-id params)))
+    (when (gcal-failed-p gevents)
+      (signal 'gcal-http-error
+              (list "Calendar event listing failed" (gcal-get-error-code gevents))))
+    (delq nil (mapcar #'gcal-oevent-from-gevent (alist-get 'items gevents)))))
 
 
 ;; Pull events to file from Google Calendar
@@ -514,7 +505,7 @@ old-events will be destroyed."
 ;;       (save-excursion
 ;;         (set-buffer (find-file-noselect file))
 
-;;         (loop for oevent in oevents
+;;         (cl-loop for oevent in oevents
 ;;               do (when (and oevent
 ;;                             ;;(not (org-id-find-id-in-file (gcal-oevent-id oevent) file)))
 ;;                             (not (org-id-find (gcal-oevent-id oevent))))
@@ -524,15 +515,17 @@ old-events will be destroyed."
 (defun gcal-org-pull-to-file (calendar-id
                               file headline cache-file
                               &optional params)
+  "Merge a full query snapshot from CALENDAR-ID into FILE under HEADLINE.
+Use CACHE-FILE only with a consistent set of filters in PARAMS.  Partial
+snapshots (pageToken, syncToken or fields) cannot be merged safely."
+  (when (cl-some (lambda (param) (member (car param)
+                                       '(pageToken "pageToken" syncToken "syncToken"
+                                         fields "fields")))
+                 params)
+    (user-error "Org file synchronization requires a complete calendar snapshot"))
   (let* (result-events
-         ;; (cur-events (gcal-org-parse-file file))
-         (old-events (gcal-oevents-load cache-file))
-         (new-events (gcal-org-pull-oevents calendar-id params)))
-
-    ;; check error
-    (if (gcal-failed-p new-events)
-        (error "error %s" new-events))
-
+         (new-events (gcal-org-pull-oevents calendar-id params))
+         (old-events (gcal-oevents-load cache-file)))
     ;; merge
     (gcal-oevents-diff
      old-events
@@ -664,33 +657,22 @@ old-events will be destroyed."
     (replace-match text t t nil 4)))
 
 (defun gcal-org-get-schedule-element (&optional keyword)
-  "CLOSED,DEADLINE,SCHEDULEDのプロパティ値をorg-element-timestamp-parserの戻り値で取得します。日付の範囲表現も取得できます。"
+  "Return the Org planning timestamp for KEYWORD (default SCHEDULED)."
   (save-excursion
     (org-back-to-heading t)
     (forward-line)
-    (if (and (org-looking-at-p org-planning-line-re)
-             (re-search-forward
-              (format "\\<%s: *" (or keyword "SCHEDULED")) (line-end-position) t))
-        (org-element-timestamp-parser))))
+    (when (and (org-looking-at-p org-planning-line-re)
+               (re-search-forward
+                (format "\\<%s: *" (regexp-quote (or keyword "SCHEDULED")))
+                (line-end-position) t))
+      (org-element-timestamp-parser))))
 
 (defun gcal-org-get-schedule-ts-range (&optional keyword)
-  "CLOSED,DEADLINE,SCHEDULEDのプロパティ値をgcal-ts値で取得します。"
-  (let* ((elem (cadr (gcal-org-get-schedule-element keyword)))
-         (ts-start   (list
-                      (plist-get elem :year-start)
-                      (plist-get elem :month-start)
-                      (plist-get elem :day-start)
-                      (plist-get elem :hour-start)
-                      (plist-get elem :minute-start)))
-         (ts-end     (list
-                      (plist-get elem :year-end)
-                      (plist-get elem :month-end)
-                      (plist-get elem :day-end)
-                      (plist-get elem :hour-end)
-                      (plist-get elem :minute-end)))
-         (recurrence (gcal-org-make-recurrence elem)))
-    (if elem
-        (list ts-start ts-end recurrence))))
+  "Return the start, end, and recurrence for Org planning KEYWORD."
+  (when-let* ((ts (gcal-org-get-schedule-element keyword)))
+    (list (gcal-org--timestamp-start ts)
+          (gcal-org--timestamp-end ts)
+          (gcal-org-make-recurrence ts))))
 
 (defun gcal-org-set-schedule-ts-range (ts-range &optional keyword)
   "CLOSED,DEADLINE,SCHEDULEDのプロパティ値をgcal-ts値から設定します。"
@@ -769,7 +751,7 @@ old-events will be destroyed."
                (cons "%{ts-end}" (gcal-oevent-ts-end oevent))
                (cons "%{ts-prefix}" (gcal-oevent-ts-prefix oevent))
                (cons "%{ts-prefix-colon}"
-                     (if-let ((ts-prefix (gcal-oevent-ts-prefix oevent)))
+                     (if-let* ((ts-prefix (gcal-oevent-ts-prefix oevent)))
                          (concat ts-prefix ": ")))
                (cons "%{location}" location)
                (cons "%{propname-location-br}"
@@ -791,7 +773,7 @@ old-events will be destroyed."
       (if (re-search-forward
            (format org-complex-heading-regexp-format (regexp-quote headline))
            nil t)
-          (goto-char (point-at-bol))
+          (goto-char (line-beginning-position))
         ;; insert new headline
         (goto-char (point-max))
         (if (not (bolp)) (insert "\n"))
@@ -815,21 +797,22 @@ old-events will be destroyed."
 ます。"
   (let ((curr cons-oevents)
         result)
-    (while (cdr curr)
+    (while (and (not result) (cdr curr))
       (let ((oe (cadr curr)))
-        (when (and oe
-                   (equal (gcal-oevent-id oe) id)
-                   (equal (gcal-oevent-ord oe) ord))
-          (setcdr curr (cddr curr)) ; remove element
-          (setq curr nil)           ; break loop
-          (setq result oe)))
-      (setq curr (cdr curr)))
+        (if (and oe
+                 (equal (gcal-oevent-id oe) id)
+                 (equal (gcal-oevent-ord oe) ord))
+            (progn
+              (setcdr curr (cddr curr))
+              (setq result oe))
+          (setq curr (cdr curr)))))
     result))
 
 (defun gcal-oevents-diff (old-oevents new-oevents func-mod func-add func-del func-eq)
-  "Compare the two oevent list(OLD-EVENTS NEW-EVENTS) and call FUNC-MOD,FUNC-ADD,FUNC-DEL,FUNC-EQ on each event."
-  (let ((cons-old-oevents (cons nil old-oevents)))
-    (loop for new-oe in new-oevents
+  "Compare OLD-OEVENTS and NEW-OEVENTS without modifying either list.
+Call FUNC-MOD, FUNC-ADD, FUNC-DEL or FUNC-EQ as appropriate for each event."
+  (let ((cons-old-oevents (cons nil (copy-sequence old-oevents))))
+    (cl-loop for new-oe in new-oevents
           do (let ((old-oe (gcal-oevents-find-first-and-remove
                             cons-old-oevents
                             (gcal-oevent-id new-oe)
@@ -848,7 +831,7 @@ old-events will be destroyed."
                  (funcall func-eq new-oe)))))
     (setq old-oevents (cdr cons-old-oevents)))
   ;; deleted event
-  (loop for old-oe in old-oevents
+  (cl-loop for old-oe in old-oevents
         do (funcall func-del old-oe)))
 
 
@@ -994,11 +977,11 @@ old-events will be destroyed."
          (start (cdr (assq 'start gevent)))
          (end   (cdr (assq 'end gevent)))
          (ts-start (if start (gcal-ts-from-gtime start)))
-         (ts-end   (if start (gcal-ts-from-gtime end)))
+         (ts-end   (if end (gcal-ts-from-gtime end)))
          (recurrence (cdr (assq 'recurrence gevent)))
          ;;(created (cdr (assq 'created gevent)))
          ;;(updated (cdr (assq 'updated gevent)))
-         (summary (cdr (assq 'summary gevent)))
+         (summary (or (alist-get 'summary gevent) ""))
          (location (cdr (assq 'location gevent)))
          (ex-props (cdr (assq 'private (cdr (assq 'extendedProperties gevent)))))
          (ex-prop-ord (cdr (assq 'gcalOrd ex-props)))
@@ -1102,7 +1085,7 @@ base32hexへ変換します。"
                       (substring id 26)))))
 
 (defun gcal-oevent-base32hex-uuid-irreversible-p (id)
-  "ID がUUIDのbase32hex表記であり、かつ、UUIDへ変換して再度base32hexに変換したときに ID に戻らないなら(不可逆なら) t を返します。Googleカレンダーで作成した予定はなぜかそのようなIDを持つことがあります。"
+  "Return non-nil if ID would not round-trip through a base32hex UUID."
   ;; ex: 08upbl98ch96ef8s14lg3f0r8v => t
   ;; ex: 08upbl98ch96ef8s14lg3f0r8s => nil
   (and (gcal-base32hex-p id) (= (length id) 26)
@@ -1146,7 +1129,7 @@ base32hexへ変換します。"
   (gcal-events-update calendar-id (gcal-oevent-gevent-id oevent) (gcal-oevent-to-gevent oevent)))
 
 (defun gcal-oevent-patch (calendar-id old-oevent new-oevent)
-  (if-let ((delta-gevent (gcal-org-diff-gevents
+  (if-let* ((delta-gevent (gcal-org-diff-gevents
                           (gcal-oevent-to-gevent old-oevent)
                           (gcal-oevent-to-gevent new-oevent))))
       (gcal-events-patch
@@ -1160,11 +1143,11 @@ base32hexへ変換します。"
   (gcal-events-delete calendar-id (gcal-oevent-gevent-id oevent)))
 
 (defun gcal-oevents-insert (calendar-id oevents)
-  (loop for oevent in oevents
+  (cl-loop for oevent in oevents
         do (gcal-oevent-insert calendar-id oevent)))
 
 (defun gcal-oevents-delete (calendar-id oevents)
-  (loop for oevent in oevents
+  (cl-loop for oevent in oevents
         do (gcal-oevent-delete calendar-id oevent)))
 
 
@@ -1210,13 +1193,16 @@ base32hexへ変換します。"
     ts-end))
 
 (defun gcal-ts-end-inclusive (ts-start ts-end)
-  "Reverse gcal-ts-end-exclusive."
-  (if (and ts-end (gcal-ts-date-only ts-end))
-      (let* ((t-start (gcal-ts-to-time ts-start))
-             (t-end   (gcal-ts-to-time ts-end))
-             (t-end-1 (time-subtract t-end (seconds-to-time (* 24 60 60)))))
-        (gcal-ts-from-time
-         (if (time-less-p t-start t-end-1) t-end-1 t-start) t))
+  "Convert exclusive TS-END to an inclusive date, no earlier than TS-START."
+  (if (and ts-start ts-end (gcal-ts-date-only ts-end))
+      ;; All-day values are civil dates, not 24-hour periods in local time.
+      (let* ((start (encode-time 0 0 0 (nth 2 ts-start)
+                                 (nth 1 ts-start) (nth 0 ts-start) t))
+             (previous (encode-time 0 0 0 (1- (nth 2 ts-end))
+                                    (nth 1 ts-end) (nth 0 ts-end) t))
+             (date (decode-time (if (time-less-p previous start) start previous)
+                                t)))
+        (list (nth 5 date) (nth 4 date) (nth 3 date) nil nil))
     ts-end))
 
 (defun gcal-ts-to-gtime (ts)
@@ -1269,7 +1255,7 @@ base32hexへ変換します。"
 (defun gcal-ts-append-repeater (ts-str recurrence)
   "タイムスタンプ文字列TS-STRにRECURRENCEから生成したリピーターを付加したものを返します。"
   (if recurrence
-      (if-let ((repeater (gcal-ts-repeater-from-recurrence recurrence)))
+      (if-let* ((repeater (gcal-ts-repeater-from-recurrence recurrence)))
           (concat
            (substring ts-str 0 -1)
            repeater
@@ -1279,7 +1265,7 @@ base32hexへ変換します。"
     ts-str))
 
 (defun gcal-ts-repeater-from-recurrence (recurrence)
-  "RECURRENCEをタイムスタンプのリピーター部分に変換します。変換できない場合(RECURRENCEがnil、対応していない指定等)の場合はnilを返します。"
+  "Return the Org repeater for RECURRENCE, or nil if unsupported."
   (if (and (sequencep recurrence) (= (length recurrence) 1))
       (let ((str (elt recurrence 0)))
         ;; @todo 同じ意味になる様々な表記に対応する。少なくともGoolgeカレンダーで指定が出来てorg-modeのタイムスタンプで対応できる表記は網羅したい。
@@ -1297,7 +1283,7 @@ base32hexへ変換します。"
                   str))
             (let ((freq (match-string 1 str))
                   (interval (match-string 3 str)))
-              (if-let ((repeater-suffix
+              (if-let* ((repeater-suffix
                         (cdr
                          ;; "SECONDLY" "MINUTELY" are not supported
                          (assoc freq '(("HOURLY" . "h")
@@ -1346,7 +1332,7 @@ RECURRENCEがnilの場合、リピーターがないタイムスタンプで表�
   "タイムスタンプ直後にある#(で始まるリストを返します。"
   (car
    (gcal-ts-get-additional-properties-range
-    (plist-get ts :end))))
+    (gcal-org--timestamp-property ts :end))))
 
 (defun gcal-ts-get-additional-property (ts key)
   "タイムスタンプ直後にある#(で始まるリストからプロパティを取得します。"
@@ -1374,7 +1360,7 @@ RECURRENCEがnilの場合、リピーターがないタイムスタンプで表�
 
 (defun gcal-ts-delete-additional-property (ts-end key)
   "TS-END直後にある#(で始まるリストからプロパティを削除します。"
-  (if-let ((plist-range (gcal-ts-get-additional-properties-range ts-end)))
+  (if-let* ((plist-range (gcal-ts-get-additional-properties-range ts-end)))
       (let ((plist (car plist-range))
             (begin (cadr plist-range))
             (end (caddr plist-range)))

@@ -2,11 +2,11 @@
 
 all:
 
-REPO_USER    := conao3
 PACKAGE_NAME := gcal
-REPO_NAME    := gcal.el
 
 EMACS        ?= emacs
+ELISP         = $(PACKAGE_NAME).el $(PACKAGE_NAME)-org.el
+BATCH_EMACS   = $(EMACS) -Q --batch -L .
 
 ##################################################
 
@@ -27,20 +27,18 @@ help:
 	$(info ========)
 	$(info   - make clean    # Clean compiled files)
 	$(info )
-	$(info This Makefile required `keg`)
-	$(info See https://github.com/$(REPO_USER)/$(REPO_NAME)#contribution)
-	$(info )
 
 ##############################
 
 build:
-	keg build
+	$(BATCH_EMACS) -f batch-byte-compile $(ELISP)
 
 lint:
-	keg lint
+	$(BATCH_EMACS) --eval '(setq byte-compile-error-on-warn t)' \
+		-f batch-byte-compile $(ELISP) $(PACKAGE_NAME)-tests.el
 
 test: build
-	keg exec $(EMACS) --batch -l $(PACKAGE_NAME)-tests.el -f cort-test-run
+	$(BATCH_EMACS) -l $(PACKAGE_NAME)-tests.el -f ert-run-tests-batch-and-exit
 
 clean:
-	keg clean
+	$(RM) $(ELISP:.el=.elc) $(PACKAGE_NAME)-tests.elc

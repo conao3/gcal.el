@@ -16,11 +16,12 @@ Interact with Google Calendar directly from Emacs. List calendars, query events,
 
 * Features
 
-- Full Google Calendar API access via OAuth 2.0
+- OAuth 2.0 authentication for supported Google Calendar operations
 - List, create, update, and delete calendar events
 - Bidirectional sync between org-mode files and Google Calendar
-- Time zone support
-- Delta synchronization for efficient updates
+- Local-time offsets that account for daylight saving time on the event date
+- Single-page and all-page listing, with the final sync token when available
+- Delta synchronization for Org uploads
 
 * Requirements
 
@@ -51,13 +52,23 @@ Clone this repository and add it to your load path:
 (setq gcal-client-secret "YOUR_CLIENT_SECRET")
 #+END_SRC
 
+Note: First-time sign-in still uses the legacy OAuth out-of-band redirect.
+This package does not implement a browser loopback sign-in. An existing
+working token cache can be used, and expired access tokens can be refreshed
+when the cache contains a valid refresh token.
+
 ** Time Zone
 
-Set your default time zone (IANA format):
+Set the IANA =timeZone= included in event data:
 
 #+BEGIN_SRC elisp
 (setq gcal-default-time-zone "America/New_York")
 #+END_SRC
+
+=gcal-datetime= and =gcal-gtime= interpret date and time arguments in
+Emacs's local time zone; set =gcal-default-time-zone= to match that zone
+when creating timed events. The numeric offset is calculated on the event
+date, including any daylight saving time.
 
 * Usage
 
@@ -66,25 +77,43 @@ Set your default time zone (IANA format):
 #+BEGIN_SRC elisp
 (require 'gcal)
 
-;; List all your calendars
+;; List the first page of your calendars
 (gcal-calendar-list-list)
 
 ;; List events from a specific calendar
 (gcal-events-list
- "your-email@gmail.com"
+ "primary"
  `((timeMin . ,(gcal-datetime 2024 1 1))
    (timeMax . ,(gcal-datetime 2024 2 1))))
 
 ;; Create a new event
 (gcal-events-insert
- "your-email@gmail.com"
+ "primary"
  `((start . ,(gcal-gtime 2024 1 15))
    (end . ,(gcal-gtime 2024 1 16))
    (summary . "Team Meeting")))
 
 ;; Delete an event
-(gcal-events-delete "your-email@gmail.com" "event-id")
+(gcal-events-delete "primary" "event-id")
 #+END_SRC
+
+** Listing Every Page
+
+The original =gcal-calendar-list-list= and =gcal-events-list= still return
+one response page. Use the =-all= variants when you need all matching items:
+
+#+BEGIN_SRC elisp
+(alist-get 'items (gcal-calendar-list-list-all '((minAccessRole . "owner"))))
+(gcal-events-list-all "primary" '((maxResults . 50)))
+#+END_SRC
+
+All-page responses keep items in API order and keep other fields from
+the final page, including =nextSyncToken= when Google supplies it.
+The functions preserve query filters across pages. If you pass a
+=fields= projection, include both =items= and =nextPageToken= to avoid
+hiding items or truncating the result. A failed page returns its API
+error instead of partial results; a missing or malformed HTTP response
+signals =gcal-http-error=.
 
 ** Org-mode Integration
 
@@ -94,10 +123,10 @@ Synchronize your org files with Google Calendar:
 (require 'gcal-org)
 
 ;; Push an org file to Google Calendar
-(gcal-org-push-file "your-email@gmail.com" "~/schedule.org")
+(gcal-org-push-file "primary" "~/schedule.org")
 
 ;; With custom cache file
-(gcal-org-push-file "your-email@gmail.com" "~/schedule.org" "~/schedule.gcal-cache")
+(gcal-org-push-file "primary" "~/schedule.org" "~/schedule.gcal-cache")
 #+END_SRC
 
 ** Parsing and Uploading Events
@@ -111,49 +140,64 @@ Synchronize your org files with Google Calendar:
 
 ;; Upload events to Google Calendar
 (gcal-org-push-oevents
- "your-email@gmail.com"
+ "primary"
  (gcal-org-parse-file "~/schedule.org")
  nil)
 
 ;; Delta upload (only changes)
 (gcal-org-push-oevents
- "your-email@gmail.com"
+ "primary"
  (gcal-org-parse-file "~/schedule.org")
  (gcal-org-parse-file "~/schedule.org.old"))
 
 ;; Delete events from Google Calendar
 (gcal-org-push-oevents
- "your-email@gmail.com"
+ "primary"
  nil
  (gcal-org-parse-file "~/schedule.org"))
 #+END_SRC
 
 ** Downloading Events
 
+=gcal-org-pull-oevents= fetches and converts all pages. A fetch failure
+signals =gcal-http-error= rather than returning an empty event list.
+=gcal-org-pull-to-file= fetches a full filtered snapshot before reading
+the merge cache or modifying the Org buffer. Use the same filters for
+each cache file; the file merge does not accept =pageToken=, =syncToken=,
+or =fields=, because these can represent an incomplete snapshot.
+
 #+BEGIN_SRC elisp
 ;; Download events from Google Calendar
 (gcal-org-pull-oevents
- "your-email@gmail.com"
+ "primary"
  `((timeMin . ,(gcal-time-format (current-time) nil))))
 #+END_SRC
 
 * API Reference
 
-| Function                  | Description                    |
-|---------------------------+--------------------------------|
-| =gcal-calendar-list-list= | List all calendars             |
-| =gcal-events-list=        | List events from a calendar    |
-| =gcal-events-get=         | Get a specific event           |
-| =gcal-events-insert=      | Create a new event             |
-| =gcal-events-update=      | Update an existing event       |
-| =gcal-events-patch=       | Partially update an event      |
-| =gcal-events-delete=      | Delete an event                |
-| =gcal-events-quick-add=   | Quick add event from text      |
-| =gcal-org-push-file=      | Sync org file to calendar      |
-| =gcal-org-parse-buffer=   | Parse current buffer for events|
-| =gcal-org-parse-file=     | Parse org file for events      |
-| =gcal-org-push-oevents=   | Upload parsed events           |
-| =gcal-org-pull-oevents=   | Download events from calendar  |
+| Function                      | Description                         |
+|-------------------------------+-------------------------------------|
+| =gcal-calendar-list-list=     | List one page of calendars          |
+| =gcal-calendar-list-list-all= | List every calendar page            |
+| =gcal-events-list=            | List one event page                 |
+| =gcal-events-list-all=        | List every matching event page      |
+| =gcal-events-get=             | Get a specific event                |
+| =gcal-events-insert=          | Create a new event                  |
+| =gcal-events-update=          | Update an existing event            |
+| =gcal-events-patch=           | Partially update an event           |
+| =gcal-events-delete=          | Delete an event                     |
+| =gcal-events-quick-add=       | Quick add an event from text        |
+| =gcal-org-push-file=          | Sync an Org file to a calendar      |
+| =gcal-org-parse-buffer=       | Parse the current buffer for events |
+| =gcal-org-parse-file=         | Parse an Org file for events        |
+| =gcal-org-push-oevents=       | Upload parsed events                |
+| =gcal-org-pull-oevents=       | Download all matching Org events    |
+
+* Development
+
+With Emacs and Make installed, run =make lint= for strict byte compilation
+and =make test= for the offline ERT suite. These commands do not install
+packages or make Google Calendar requests.
 
 * Further Reading
 

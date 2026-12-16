@@ -32,7 +32,7 @@
 ;; gcal has below APIs
 
 ;;   ;; list my calendars
-;;   (gcal-calendar-list-list) ;; Calendar List
+;;   (gcal-calendar-list-list) ;; First page of calendars
 
 ;;   ;; list events
 ;;   (gcal-events-list
@@ -54,6 +54,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'format-spec)
 (require 'url)
 (require 'url-util)
 (require 'json)
@@ -99,17 +100,8 @@ Like xxxxxxxxxxxxxxxxxxxxxxxx"
 ;;;; HTTP
 
 (defun gcal-http-make-query-string (params)
-  "Build query string from PARAMS.
-
-Example:
-  (gcal-http-make-query-string '((\"a\" . \"b\") (\"c\" . \"d\")))
-  ;;=> \"a=b&c=d\"
-
-  (gcal-http-make-query-string '((a . \"b\") (c . \"d\")))
-  ;;=> \"a=b&c=d\"
-
-  (gcal-http-make-query-string '((a . \"b\") (c . (\"d\" \"e\"))))
-  ;;=> \"a=b&c=d&c=e\""
+  "Build a URL query string from the alist PARAMS.
+A list value is encoded as repeated occurrences of its key."
   (cl-flet ((concat-args
              (elm)
              (format "%s=%s"
@@ -131,41 +123,55 @@ Example:
    (when params
      (concat "?" (gcal-http-make-query-string params)))))
 
+(define-error 'gcal-http-error "Google Calendar HTTP error")
+
 (defun gcal-http-parse-response-buffer (&optional buf)
-  "Parse HTTP response BUF."
+  "Parse HTTP response BUF as (CODE STATUS HEADERS BODY)."
   (with-current-buffer (or buf (current-buffer))
-    (goto-char (point-min))
-
-    (let (code status headers body)
-      ;; HTTP/1.1 200 OK
-      (looking-at "^HTTP/[^ ]+ \\([0-9]+\\) ?\\(.*\\)$")
-      (setq code (string-to-number (match-string 1)))
-      (setq status (match-string 2))
-
-      ;; headers
-      ;; Content-Type: application/json; charset=UTF-8
-      ;; Content-Length: 2134
-      (forward-line)
-      (while (not (eolp))
-        (when (looking-at "^\\([^:]+\\): \\(.*\\)$")
-          (push `(,(match-string 1) . ,(match-string 2)) headers))
-        (forward-line))
-      
-      ;; body
-      (forward-line)
-      (setq body (buffer-substring (point) (point-max)))
-
-      (list code status (nreverse headers) body))))
+    (save-excursion
+      (save-match-data
+        (goto-char (point-min))
+        (unless (looking-at "^HTTP/[^ ]+ \\([0-9][0-9][0-9]\\) ?\\([^\r\n]*\\)\r?$")
+          (signal 'gcal-http-error '("Invalid HTTP status line")))
+        (let ((code (string-to-number (match-string 1)))
+              (status (match-string-no-properties 2))
+              headers)
+          (forward-line)
+          (while (and (not (eobp)) (not (looking-at "\r?$")))
+            (when (looking-at "^\\([^:\r\n]+\\):[ \t]*\\([^\r\n]*\\)")
+              (push (cons (match-string-no-properties 1)
+                          (match-string-no-properties 2))
+                    headers))
+            (forward-line))
+          (when (eobp)
+            (signal 'gcal-http-error '("Missing HTTP header separator")))
+          (forward-line)
+          (list code status (nreverse headers)
+                (buffer-substring-no-properties (point) (point-max))))))))
 
 (defun gcal-http-response-to-json (response)
-  "Convert HTTP RESPONSE to parsed JSON object."
+  "Convert HTTP RESPONSE to JSON, retaining structured API errors.
+Return nil for HTTP 204.  An unsuccessful response without a Google
+error object gets a synthetic error object containing its HTTP status."
   (let ((status (nth 0 response))
-        (body (nth 3 response)))
+        (body (let ((body (nth 3 response)))
+                (if (multibyte-string-p body)
+                    body
+                  (decode-coding-string body 'utf-8))))
+        (json-array-type 'list)
+        (json-object-type 'alist)
+        (json-key-type 'symbol))
     (cond
-     ((= status 204) nil)               ; 204 No Content
+     ((= status 204) nil)
+     ((<= 200 status 299)
+      (condition-case nil
+          (json-read-from-string body)
+        (json-error (signal 'gcal-http-error '("Invalid HTTP JSON response")))))
      (t
-      (let ((json-array-type 'list))
-        (json-read-from-string (decode-coding-string body 'utf-8)))))))
+      (let ((json (ignore-errors (json-read-from-string body))))
+        (if (ignore-errors (gcal-get-error-code json))
+            json
+          (list (cons 'error (list (cons 'code status))))))))))
 
 ;;; request wrapper
 
@@ -188,10 +194,13 @@ Optional:
            (error "Unknown type: %s" method))))
         (url-request-extra-headers headers)
         (url-request-data req-body))
-    (with-current-buffer (url-retrieve-synchronously (gcal-http-make-query-url url params))
+    (let ((response (url-retrieve-synchronously
+                     (gcal-http-make-query-url url params) t)))
+      (unless (buffer-live-p response)
+        (signal 'gcal-http-error '("No HTTP response")))
       (unwind-protect
-          (gcal-http-parse-response-buffer)
-        (kill-buffer)))))
+          (gcal-http-parse-response-buffer response)
+        (kill-buffer response)))))
 
 (defun gcal-http-request-json (method url &optional params json)
   "Send request via METHOD (with PARAMS and JSON BODY) to URL."
@@ -214,7 +223,7 @@ Optional:
 (defun gcal-retrieve-json-request (method url &optional params headers req-body)
   "Send HTTP request and return JSON object.
 
-See `gcal-http' for METHOD URL PARAMS HEADERS REQ-BODY docstring."
+See `gcal-http-request' for the argument descriptions."
   (declare (indent 2))
   (gcal-http-response-to-json
    (gcal-http-request method url params headers req-body)))
@@ -228,7 +237,7 @@ See `gcal-http' for METHOD URL PARAMS HEADERS REQ-BODY docstring."
 (defun gcal-retrieve-json-post-www-form (url &optional params)
   "Send HTTP POST request (x-www-form-url-encoded) and return JSON object.
 
-See `gcal-http' for URL PARAMS docstring."
+See `gcal-http-post-www-form' for the argument descriptions."
   (declare (indent 1))
   (gcal-http-response-to-json
    (gcal-http-post-www-form url params)))
@@ -244,7 +253,7 @@ See `gcal-http' for URL PARAMS docstring."
 (defun gcal-oauth-get (auth-url token-url client-id client-secret scope)
   "Get oauth token, return `gcal-oauth-token'.
 
-Argumemnts:
+Arguments:
   AUTH-URL string: URL to auth
   TOKEN-URL string: URL to token
   CLIENT-ID string: client id
@@ -265,18 +274,32 @@ Argumemnts:
                                      ("scope" . ,scope))))
                                  (read-string "Enter the authentication code your browser displayed: ")))))))
     (let-alist result
+      (unless (and (stringp .access_token) (numberp .expires_in))
+        (signal 'gcal-http-error (list "OAuth token exchange failed"
+                                       (gcal-get-error-code result))))
       (gcal-oauth-token-new
        :access .access_token
        :expires (time-add (current-time) (seconds-to-time .expires_in))
-       :refresh .refreshtoken
+       :refresh .refresh_token
        :url token-url))))
+
+(defun gcal--oauth-token-usable-p (token)
+  "Return non-nil if TOKEN has a usable, unexpired access token."
+  (and (gcal-oauth-token-p token)
+       (stringp (gcal-oauth-token-access token))
+       (not (string-empty-p (gcal-oauth-token-access token)))
+       (gcal-oauth-token-expires token)
+       (ignore-errors
+         (time-less-p (current-time) (gcal-oauth-token-expires token)))))
 
 (defun gcal-oauth-refresh (token token-url client-id client-secret)
   "Refresh TOKEN, return `gcal-oauth-token'.
 
 See `gcal-oauth-get' for TOKEN-URL CLIENT-ID CLIENT-SECRET."
-  (when (and token
-             (time-less-p (gcal-oauth-token-expires token) (current-time)))
+  (when (and (gcal-oauth-token-p token)
+             (not (gcal--oauth-token-usable-p token))
+             (stringp (gcal-oauth-token-refresh token))
+             (not (string-empty-p (gcal-oauth-token-refresh token))))
     (let ((result (gcal-retrieve-json-post-www-form token-url
                     `(("client_id" . ,client-id)
                       ("client_secret" . ,client-secret)
@@ -284,10 +307,12 @@ See `gcal-oauth-get' for TOKEN-URL CLIENT-ID CLIENT-SECRET."
                       ("grant_type" . "refresh_token")
                       ("refresh_token" . ,(gcal-oauth-token-refresh token))))))
       (let-alist result
-        (when (and .access_token .expires_in)
+        (when (and (stringp .access_token) (numberp .expires_in))
           (setf (gcal-oauth-token-access token) .access_token)
           (setf (gcal-oauth-token-expires token)
                 (time-add (current-time) (seconds-to-time .expires_in)))
+          (when (stringp .refresh_token)
+            (setf (gcal-oauth-token-refresh token) .refresh_token))
           token)))))
 
 (defun gcal-oauth-save-token (file token)
@@ -304,17 +329,18 @@ See `gcal-oauth-get' for TOKEN-URL CLIENT-ID CLIENT-SECRET."
        (buffer-string)))))
 
 (defun gcal-oauth-token (token auth-url token-url client-id client-secret scope token-file)
-  "Get oauth token.
-
-Arguments:
-  TOKEN AUTH-URL TOKEN-URL CLIENT-ID CLIENT-SECRET SCOPE TOKEN-FILE"
-  (or
-   (gcal-oauth-load-token token-file)
-   (let ((token (or
-                 (gcal-oauth-refresh token token-url client-id client-secret)
-                 (gcal-oauth-get auth-url token-url client-id client-secret scope))))
-     (gcal-oauth-save-token token-file token)
-     token)))
+  "Get an OAuth token using TOKEN in memory or the cache at TOKEN-FILE.
+Use AUTH-URL, TOKEN-URL, CLIENT-ID, CLIENT-SECRET and SCOPE when needed."
+  (if (gcal--oauth-token-usable-p token)
+      token
+    (let ((cached (or (and (gcal-oauth-token-p token) token)
+                      (gcal-oauth-load-token token-file))))
+      (if (gcal--oauth-token-usable-p cached)
+          cached
+        (let ((fresh (or (gcal-oauth-refresh cached token-url client-id client-secret)
+                         (gcal-oauth-get auth-url token-url client-id client-secret scope))))
+          (gcal-oauth-save-token token-file fresh)
+          fresh)))))
 
 
 ;;;; Google Calendar OAuth
@@ -343,7 +369,7 @@ Arguments:
 (defun gcal-calendar-api-backend (method resource &rest args)
   "Get Google Calendar API method and URL.
 
-Argumemnt:
+Arguments:
   METHOD symbol: (:get :delete ...)
   RESOURCE symbol: (:acl :calendar-list :calendars :channels
                     :colors :events :freebusy :settings)
@@ -448,84 +474,127 @@ See https://developers.google.com/calendar/v3/reference"
           (:settings
            (cl-case method
              (:get
-              '(:get "/users/me/settings/setting"))
+              '(:get "/users/me/settings/%a"))
              (:list
               '(:get "/users/me/settings"))
              (:watch
               '(:post "/users/me/settings/watch")))))))
+    (unless url
+      (error "Unsupported Google Calendar method or resource"))
     (list
      method
      (concat gcal-calendar-url
              (format-spec
               url
-              `((?a . ,(nth 0 args))
-                (?b . ,(nth 1 args))
-                (?c . ,(nth 2 args))
-                (?d . ,(nth 3 args))
-                (?e . ,(nth 4 args))))))))
+              (cl-loop for field in '(?a ?b ?c ?d ?e)
+                       for arg in args
+                       collect
+                       (cons field
+                             (if (and (stringp arg) (not (string-empty-p arg)))
+                                 (url-hexify-string arg)
+                               (error "Calendar resource ID must be a nonempty string")))))))))
 
-
 ;;;; API Wrapper
 
-;; CalendarList
+(defun gcal--calendar-request (method resource ids &optional params data)
+  "Call METHOD on RESOURCE with path IDS, query PARAMS, and JSON DATA."
+  (pcase-let* ((`(,http-method ,url)
+                (apply #'gcal-calendar-api-backend method resource ids))
+               (headers (list (cons "Authorization"
+                                    (concat "Bearer " (gcal-access-token))))))
+    (gcal-retrieve-json-request http-method url params
+      (if data (cons '("Content-Type" . "application/json") headers) headers)
+      (when data (encode-coding-string (json-encode data) 'utf-8)))))
 
 (defun gcal-calendar-list-list ()
-  "CalendarList: list"
-  (gcal-retrieve-json-get (gcal-calendar-api-url 'list 'calendar-list)
-    (gcal-access-token-params)))
-
-;; Events
+  "Return the first page of calendars."
+  (gcal--calendar-request :list :calendar-list nil))
 
 (defun gcal-events-list (calendar-id &optional params)
-  "Events: list"
-  (gcal-retrieve-json-get (gcal-calendar-api-url 'list 'events calendar-id)
-    (append (gcal-access-token-params) params)))
+  "Return one page of events on CALENDAR-ID filtered by PARAMS."
+  (gcal--calendar-request :list :events (list calendar-id) params))
 
 (defun gcal-events-get (calendar-id event-id &optional params)
-  "Events: get"
-  (gcal-retrieve-json-get (gcal-calendar-api-url 'get 'events calendar-id event-id)
-    (append (gcal-access-token-params) params)))
+  "Return EVENT-ID on CALENDAR-ID, with query PARAMS."
+  (gcal--calendar-request :get :events (list calendar-id event-id) params))
 
 (defun gcal-events-quick-add (calendar-id text &optional params)
-  "Events: quickAdd"
-  (gcal-retrieve-json-post-json (gcal-calendar-api-url 'quick-add 'events calendar-id)
-    (append (gcal-access-token-params) params `(("text" . ,text)))
-    nil))
+  "Create an event on CALENDAR-ID from TEXT, with query PARAMS."
+  (gcal--calendar-request :quick-add :events (list calendar-id)
+                          (append params (list (cons 'text text)))))
 
 (defun gcal-events-insert (calendar-id event-data &optional params)
-  "Events: insert
-
-Example:
-  (gcal-events-insert
-   \"xxxxxxxxxxxxx@group.calendar.google.com\"
-   `((start (date \"2016-05-25\"))
-     (end (date \"2016-05-26\"))
-     (summary . \"First Test Event\")))"
-  (gcal-retrieve-json-post-json (gcal-events-url calendar-id)
-    (append (gcal-access-token-params) params)
-    event-data))
+  "Create EVENT-DATA on CALENDAR-ID, with query PARAMS."
+  (gcal--calendar-request :insert :events (list calendar-id) params event-data))
 
 (defun gcal-events-patch (calendar-id event-id event-data &optional params)
-  "Events: patch"
-  (gcal-retrieve-json-request-json
-      "PATCH" (gcal-events-url calendar-id event-id)
-    (append (gcal-access-token-params) params)
-    event-data))
+  "Patch EVENT-ID on CALENDAR-ID with EVENT-DATA and query PARAMS."
+  (gcal--calendar-request :patch :events (list calendar-id event-id)
+                          params event-data))
 
 (defun gcal-events-update (calendar-id event-id event-data &optional params)
-  "Events: update"
-  (gcal-retrieve-json-request-json
-      "PUT" (gcal-events-url calendar-id event-id)
-    (append (gcal-access-token-params) params)
-    event-data))
+  "Replace EVENT-ID on CALENDAR-ID with EVENT-DATA and query PARAMS."
+  (gcal--calendar-request :update :events (list calendar-id event-id)
+                          params event-data))
 
 (defun gcal-events-delete (calendar-id event-id &optional params)
-  "Events: delete"
-  (gcal-retrieve-json-request
-      "DELETE" (gcal-events-url calendar-id event-id)
-    (append (gcal-access-token-params) params)))
+  "Delete EVENT-ID from CALENDAR-ID, with query PARAMS."
+  (gcal--calendar-request :delete :events (list calendar-id event-id) params))
 
-
+(defun gcal--collect-pages (fetch params)
+  "Call FETCH with PARAMS and collect items through the final page."
+  (let* ((page-param (or (assq 'pageToken params) (assoc "pageToken" params)))
+         (base-params (cl-remove-if
+                       (lambda (param) (member (car param) '(pageToken "pageToken")))
+                       params))
+         (seen (make-hash-table :test #'equal))
+         (query params)
+         page token items done)
+    (when (cdr page-param)
+      (puthash (cdr page-param) t seen))
+    (while (not done)
+      (setq page (funcall fetch query))
+      (cond
+       ((not (and (consp page) (cl-every #'consp page)))
+        (signal 'gcal-http-error '("Invalid calendar list response")))
+       ((gcal-failed-p page)
+        (setq done t))
+       (t
+        (let ((page-items (alist-get 'items page)))
+          (unless (and (listp page-items) (cl-every #'consp page-items))
+            (signal 'gcal-http-error '("Invalid calendar list items")))
+          (dolist (item page-items)
+            (push item items)))
+        (setq token (alist-get 'nextPageToken page))
+        (cond
+         ((null token)
+          (setq page (cons (cons 'items (nreverse items))
+                           (assq-delete-all 'items page))
+                done t))
+         ((not (and (stringp token) (not (string-empty-p token))))
+          (signal 'gcal-http-error '("Invalid calendar page token")))
+         ((gethash token seen)
+          (signal 'gcal-http-error '("Repeated calendar page token")))
+         (t
+          (puthash token t seen)
+          (setq query (cons (cons 'pageToken token) base-params)))))))
+    page))
+
+(defun gcal-calendar-list-list-all (&optional params)
+  "Return all calendar items for query PARAMS in API page order.
+Return an API error object instead of a partial list if a page fails.
+Other fields in the result are from the final page."
+  (gcal--collect-pages
+   (lambda (query) (gcal--calendar-request :list :calendar-list nil query))
+   params))
+
+(defun gcal-events-list-all (calendar-id &optional params)
+  "Return all event items on CALENDAR-ID for query PARAMS in page order.
+Return other fields, including any nextSyncToken, from the final page.
+If any page returns an API error object, return that error instead."
+  (gcal--collect-pages (lambda (query) (gcal-events-list calendar-id query))
+                       params))
+
 ;;;; Time Utilities
 
 ;; time = Emacs Internal Time
@@ -538,15 +607,16 @@ Example:
 (defun gcal-default-time-zone ()
   gcal-default-time-zone)
 
-(defun gcal-time-zone-suffix ()
-  (let ((tz (format-time-string "%z")))
+(defun gcal-time-zone-suffix (&optional time)
+  "Return the local UTC offset at TIME as an RFC 3339 suffix."
+  (let ((tz (format-time-string "%z" time)))
     (concat (substring tz 0 3) ":" (substring tz 3))))
 
 (defun gcal-time-format (time date-only)
   (if date-only (format-time-string "%Y-%m-%d" time)
     (concat
      (format-time-string "%Y-%m-%dT%H:%M:%S" time)
-     (gcal-time-zone-suffix))))
+     (gcal-time-zone-suffix time))))
 
 (defun gcal-time-from-ymdhm (y m d hh mm)
   (encode-time 0 (or mm 0) (or hh 0) d m y))
@@ -560,7 +630,7 @@ Example:
     (cons
      (if date-only 'dateTime 'date)
      nil))
-   (when-let ((name (gcal-default-time-zone)))
+   (when-let* ((name (gcal-default-time-zone)))
      (list (cons 'timeZone name)))))
 
 (defun gcal-gtime (y m d &optional hh mm)
@@ -579,7 +649,7 @@ Example:
   (alist-get 'date gtime))
 
 (defun gcal-gtime-date-time-str (gtime)
-  "ex: ((dateTime . \"2009-10-25T11:00:54+09:00\")) => \"2009-10-25T11:00:54+09:00\" or nil"
+  "Return the dateTime string from GTIME, or nil."
   (alist-get 'dateTime gtime))
 
 (defun gcal-time-from-gtime (gtime)
