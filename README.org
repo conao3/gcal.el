@@ -195,8 +195,9 @@ or =fields=, because these can represent an incomplete snapshot.
 
 * Development
 
-With Emacs and Make installed, run =make lint= for strict byte compilation
-and =make test= for the offline ERT suite. These commands do not install
+With Emacs and Make installed, run =make check= for strict byte compilation,
+Checkdoc, and the offline ERT suite. The same checks run in CI. Run
+=make clean= to remove compiled files. These commands do not install
 packages or make Google Calendar requests.
 
 * Further Reading

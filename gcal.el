@@ -23,13 +23,13 @@
 
 ;;; Commentary:
 
-;; To use this package, add below code in your init.el.
+;; To use this package, add the following code to your init file.
 
 ;;   (require 'gcal)
 ;;   (setq gcal-client-id "xxxxxxxxx.apps.googleusercontent.com")
 ;;   (setq gcal-client-secret "xxxx-XxxxXxxXXXxx") ; API-KEY
 
-;; gcal has below APIs
+;; The package provides the following calendar operations:
 
 ;;   ;; list my calendars
 ;;   (gcal-calendar-list-list) ;; First page of calendars
@@ -221,23 +221,20 @@ Optional:
 ;;; request/response wrapper
 
 (defun gcal-retrieve-json-request (method url &optional params headers req-body)
-  "Send HTTP request and return JSON object.
-
-See `gcal-http-request' for the argument descriptions."
+  "Send METHOD to URL and decode the JSON response.
+Pass PARAMS, HEADERS and REQ-BODY to `gcal-http-request'."
   (declare (indent 2))
   (gcal-http-response-to-json
    (gcal-http-request method url params headers req-body)))
 
 (defun gcal-retrieve-json-request-json (method url &optional params json)
-  "Send request via METHOD (with PARAMS and JSON BODY) to URL."
+  "Send METHOD to URL with PARAMS and a JSON body, then decode the response."
   (declare (indent 2))
   (gcal-http-response-to-json
    (gcal-http-request-json method url params json)))
 
 (defun gcal-retrieve-json-post-www-form (url &optional params)
-  "Send HTTP POST request (x-www-form-url-encoded) and return JSON object.
-
-See `gcal-http-post-www-form' for the argument descriptions."
+  "Send form-encoded PARAMS to URL by HTTP POST and decode the response."
   (declare (indent 1))
   (gcal-http-response-to-json
    (gcal-http-post-www-form url params)))
@@ -345,7 +342,8 @@ Use AUTH-URL, TOKEN-URL, CLIENT-ID, CLIENT-SECRET and SCOPE when needed."
 
 ;;;; Google Calendar OAuth
 
-(defvar gcal-oauth-token nil)
+(defvar gcal-oauth-token nil
+  "OAuth token cached in memory for subsequent Calendar requests.")
 
 (defun gcal-access-token ()
   "Get Google Calendar access token."
@@ -605,6 +603,7 @@ If any page returns an API error object, return that error instead."
 ;;   (ex: 2016-05-01T12:34:00+09:00)
 
 (defun gcal-default-time-zone ()
+  "Return the time-zone name configured in `gcal-default-time-zone'."
   gcal-default-time-zone)
 
 (defun gcal-time-zone-suffix (&optional time)
@@ -613,15 +612,21 @@ If any page returns an API error object, return that error instead."
     (concat (substring tz 0 3) ":" (substring tz 3))))
 
 (defun gcal-time-format (time date-only)
+  "Format TIME in the local time zone.
+When DATE-ONLY is non-nil, omit the time and UTC offset."
   (if date-only (format-time-string "%Y-%m-%d" time)
     (concat
      (format-time-string "%Y-%m-%dT%H:%M:%S" time)
      (gcal-time-zone-suffix time))))
 
 (defun gcal-time-from-ymdhm (y m d hh mm)
+  "Encode local year Y, month M and day D with hour HH and minute MM.
+Absent hour and minute values default to zero."
   (encode-time 0 (or mm 0) (or hh 0) d m y))
 
 (defun gcal-time-to-gtime (time date-only)
+  "Convert TIME to a Google Calendar event-time alist.
+When DATE-ONLY is non-nil, use a date instead of a date and time."
   (append
    (list
     (cons
@@ -634,9 +639,13 @@ If any page returns an API error object, return that error instead."
      (list (cons 'timeZone name)))))
 
 (defun gcal-gtime (y m d &optional hh mm)
+  "Make a Google Calendar event time for year Y, month M and day D.
+When HH is non-nil, include the local hour HH and minute MM."
   (gcal-time-to-gtime (gcal-time-from-ymdhm y m d hh mm) (not hh)))
 
 (defun gcal-datetime (y m d &optional hh mm)
+  "Format a local date and time for year Y, month M and day D.
+The optional hour HH and minute MM default to zero."
   (gcal-time-format (gcal-time-from-ymdhm y m d hh mm) nil))
 
 ;; google => emacs
@@ -645,14 +654,16 @@ If any page returns an API error object, return that error instead."
 ;; (parse-iso8601-time-string "2015-03-06T15:42:32.354Z")
 
 (defun gcal-gtime-date-str (gtime)
-  "ex: ((date . \"2016-05-28\")) => \"2016-05-28\" or nil"
+  "Return the date string from GTIME, or nil."
   (alist-get 'date gtime))
 
 (defun gcal-gtime-date-time-str (gtime)
-  "Return the dateTime string from GTIME, or nil."
+  "Return the date and time string from GTIME, or nil."
   (alist-get 'dateTime gtime))
 
 (defun gcal-time-from-gtime (gtime)
+  "Decode the Google Calendar event time GTIME as an Emacs time value.
+A date alone denotes midnight in the local time zone."
   (let ((date (gcal-gtime-date-str gtime)))
     (if (stringp date)
         (let ((d (parse-time-string date)))
@@ -665,13 +676,16 @@ If any page returns an API error object, return that error instead."
 ;;;; utilities
 
 (defun gcal-get-error-code (response-json)
+  "Return the error code in RESPONSE-JSON, or nil if absent."
   (when (listp response-json)
     (let-alist response-json .error.code)))
 
 (defun gcal-succeeded-p (response-json)
+  "Return non-nil if RESPONSE-JSON has no error code."
   (not (gcal-get-error-code response-json)))
 
 (defun gcal-failed-p (response-json)
+  "Return non-nil if an error code is present in RESPONSE-JSON."
   (not (not (gcal-get-error-code response-json))))
 
 (provide 'gcal)
